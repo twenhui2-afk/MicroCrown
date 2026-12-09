@@ -24,7 +24,7 @@ MicroCrown/
 │   ├── models.py            # DualScaleDirectImplicitNetV2 (10.75M), ResidualToothSegUNet, FoldPCASSMBaseline
 │   ├── physics_sim.py       # Two-anchor normalization (z <= +1.2 mm), 1.5 mm DoG, online clinical CBCT simulator
 │   ├── geometry.py          # 3D mesh utilities and removed crown patch D extraction
-│   ├── defects.py           # Analytic T1–T3 defect families and out-of-distribution multi-sphere cavities
+│   ├── defects.py           # Four clinical defect families (occlusal, proximal, oblique, truncated)
 │   └── metrics.py           # Missing-surface ASD, landmarks F1/shift, homologous sections, Scheme 3A public metrics
 ├── train.py                 # Train MicroCrown, Direct CBCT-Sup, Seg-First, PCA-SSM, or residual U-Net
 ├── train_deepsdf.py         # Train & evaluate auto-decoder DeepSDF comparator

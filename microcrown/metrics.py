@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Gate 1 Six-Metric Pure-Objective Individualized Crown Evaluator.
+"""Objective Individualized Crown Geometry Evaluation Suite.
 
-Exact implementation of the 6 Main Table metrics locked in Round 3 convergence
-(workspace/T1_T3_ /the evaluation protocol):
+Implements the primary quantitative metrics:
   1. End-to-end coverage (all eligible cases in denominator)
   2. Area-weighted bidirectional missing-surface D ASD (mm), WITH far-spike inclusion
      (NO far clipping window!)
@@ -37,7 +36,7 @@ def compute_missing_surface_asd(
     """Metric #2: Area-weighted bidirectional point-to-triangle ASD on true removed patch D.
 
     Evaluated strictly on predicted CROWN faces (z >= crown_z_min_mm = -0.50 mm, excluding
-    subgingival root and any box-boundary root-apex cut cap at z = -9.5 mm) per Round 3 spec.
+    subgingival root and any box-boundary root-apex cut cap at z = -9.5 mm).
     Zero far clipping window on the crown: ANY predicted crown face whose nearest reference
     face lies in D OR whose distance to the entire GT surface exceeds tau_reg_mm (hallucinated
     outward spike, fused adjacent crown, or fused opposing crown!) is included in D_hat and
@@ -130,7 +129,7 @@ def detect_named_landmarks_complete(
     (both reference S_GT and predicted S_hat BEFORE assignment to missing patch D).
 
     - Posterior ('premolar', 'molar'):
-        * 'cusp_tip': local height maxima on upper occlusal surface (adaptive NMS 1.6 / 2.0 mm)
+        * 'cusp_tip': local height maxima on upper occlusal surface (adaptive NMS 1.5 / 2.0 mm)
         * 'fossa_nadir': local height minima strictly inside eroded occlusal table interior
     - Anterior ('anterior'):
         * 'incisal_corner': mesial/distal incisal endpoints + incisal midpoint / canine tip

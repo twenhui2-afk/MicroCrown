@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Gate 1 Leak-Free Blind T1-T3 Defect Engine + Single-Pass Post-Cut Forward CBCT
-Scene Synthesizer + Two-Point Stroke Prompt & Cervical Neighborhood Normalization.
+"""Leak-Free Blind T1-T3 Defect Engine, Single-Pass Post-Cut Forward CBCT
+Scene Synthesizer, and Two-Point Root-Cervical Prompt Utilities.
 
-Strictly enforces every Round 3 converged rule:
-  - ONLY T1, T2a, T2b, T3 (plus held-out OOD blind multi-blob cut family); ZERO T4 / severe_55.
+Core design invariants:
+  - Four clinical defect families (T1, T2a, T2b, T3) bounded below severe coronal loss (>45% volume).
   - ZERO tracing of true developmental grooves or cusp coordinates during T1-T3 carving.
   - Anterior T1 targets lingual/palatal fossa ONLY (100% incisal edge intact).
   - Premolar T3 removes 1 cusp + central fossa + contiguous axial wall (retaining >=1 intact cusp

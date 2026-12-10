@@ -376,22 +376,22 @@ def normalize_cbct_two_anchor(
 
 
 def _sample_v42_scanner_params(rng: np.random.Generator) -> dict:
-    """Wide multi-center clinical CBCT attenuation & scanner PSF spanning TJ, WH, HZ, DG & Figshare."""
-    # Draw scanner archetype: low-baseline (TJ/HZ), mid-baseline (WH/Figshare), bright-shifted (DG)
+    """Wide multi-center clinical CBCT attenuation & scanner PSF spanning three clinical scanner regimes."""
+    # Draw scanner archetype: low-contrast, mid-contrast, or high-attenuation bright clinical scanner
     mode = int(rng.integers(0, 3))
-    if mode == 0:  # Low-baseline / low enamel-dentin contrast (TJ/HZ-like)
+    if mode == 0:  # Low-baseline / low enamel-dentin contrast regime
         hu_air = float(rng.uniform(-1024.0, -350.0))
         hu_soft = float(rng.uniform(-320.0, 140.0))
         hu_bone = float(rng.uniform(180.0, 740.0))
         hu_dentin = float(rng.uniform(820.0, 1450.0))
         hu_enamel = float(hu_dentin + rng.uniform(200.0, 1150.0))
-    elif mode == 1:  # Mid clinical (WH/Figshare-like)
+    elif mode == 1:  # Mid clinical contrast regime
         hu_air = float(rng.uniform(-1024.0, -550.0))
         hu_soft = float(rng.uniform(-140.0, 220.0))
         hu_bone = float(rng.uniform(350.0, 920.0))
         hu_dentin = float(rng.uniform(1050.0, 1750.0))
         hu_enamel = float(hu_dentin + rng.uniform(450.0, 1450.0))
-    else:  # High-shifted bright clinical (DG-like)
+    else:  # High-shifted bright clinical contrast regime
         hu_air = float(rng.uniform(-750.0, 50.0))
         hu_soft = float(rng.uniform(40.0, 420.0))
         hu_bone = float(rng.uniform(620.0, 1320.0))
@@ -472,7 +472,7 @@ def _compute_tight_fov_mask(gx: np.ndarray, gy: np.ndarray, gz: np.ndarray, scen
     if not scene["has_tight_fov"]:
         return np.ones(gx.shape, dtype=np.float32)
     ca, sa = math.cos(scene["fov_az"]), math.sin(scene["fov_az"])
-    # Oblique rotated tight bounding box (matching DG / HZ / WH / TJ clinical tooth sub-volumes!)
+    # Oblique rotated tight bounding box matching clinical single-tooth sub-volumes
     u = gx * ca + gy * sa + scene["fov_tilt"] * gz
     v = -gx * sa + gy * ca
     m = (np.abs(u) <= scene["fov_hx"]) & (np.abs(v) <= scene["fov_hy"]) & (gz >= scene["fov_z_lo"]) & (gz <= scene["fov_z_hi"])

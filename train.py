@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""v4.2 Direct-CBCT Domain-Robust Unified 4-Arm Trainer (HPC GPU / CUDA).
+"""MicroCrown Unified Four-Workflow Trainer (PyTorch).
 
-Strictly isolated from v4.1 (runs under runs/v42_fold{f}/) while keeping 100% single-variable
-fairness across all 4 arms on the upgraded 5-channel v4.2 physics representation:
-  - seg_residual        : 5-ch ResidualToothSegUNet (post-cut visible residual tooth, for Arm 1 & Arm 2)
-  - arm1_ssm            : Fold-specific tooth-class PCA-SSM (Biogeneric prior baseline)
-  - arm2_seg_complete   : Segment-first binary mask (ch0=mask, ch1=0, ch2..4=geom+fov) -> V2 Net + 20 um uCT
-  - arm3_direct_cbct020 : Direct 5-ch CBCT -> DualScaleDirectImplicitNetV2 + 0.20 mm CBCT sup
-  - arm4_direct_uct20   : Direct 5-ch CBCT -> DualScaleDirectImplicitNetV2 + 20 um uCT sup (PRIMARY)
+Trains all four non-DeepSDF workflows under identical data splits and
+5-channel root-cervical normalized CBCT inputs:
+  - seg_residual        : 5-ch ResidualToothSegUNet (post-cut visible residual tooth, for Arm 1, Arm 2 & DeepSDF)
+  - arm1_ssm            : Fold-specific tooth-class PCA-SSM (20-mode statistical shape prior)
+  - arm2_seg_complete   : Segment-first binary mask (ch0=mask, ch1=0, ch2..4=geom+fov) -> DualScaleDirectImplicitNetV2 + 20 um uCT
+  - arm3_direct_cbct020 : Direct 5-ch CBCT -> DualScaleDirectImplicitNetV2 + 0.20 mm ex vivo CBCT sup
+  - arm4_direct_uct20   : Direct 5-ch CBCT -> DualScaleDirectImplicitNetV2 + 20 um uCT sup (MicroCrown)
 
-Key v4.2 domain-gap upgrades (trained strictly on 248 ex-vivo teeth, ZERO external/Figshare data):
+Key training design (trained exclusively on ex vivo paired teeth, zero in vivo training labels):
   1. Tooth-width-invariant two-anchor cervical normalization (strictly z <= +1.2 mm) + 1.5 mm
      normalized-convolution DoG contrast + explicit fov_valid 5th channel.
-  2. Multi-center clinical in-vivo simulator: 3 scanner archetypes (TJ/HZ low-contrast -> WH -> DG bright),
-     tilted 3D alveolar bone crests up to +2.6 mm, 3-mode crown soft-tissue surround, 55% tight rotated
-     sub-volume FOV crops anchored to post-cut tooth radius, 85% real 0 mm neighbors, 70% opposing bite.
-  3. Upgraded DualScaleDirectImplicitNetV2 (10.75M params; exact 10,748,370), 140 epochs, 8192 SDF queries + 768 FD normals,
-     cervical/crown-margin 2.5x weight (crushes real in-vivo bone bleed), 4.0x missing-region weight,
+  2. Online clinical CBCT simulation across three scanner attenuation regimes (low-contrast,
+     mid-contrast, and high-attenuation), tilted 3D alveolar crests up to +2.6 mm, 3-mode coronal
+     soft-tissue surround, 55% tight rotated FOV crops anchored to post-cut tooth radius, 85% adjacent
+     teeth, and 70% opposing bite.
+  3. DualScaleDirectImplicitNetV2 (10.75M params; exact 10,748,370), 140 epochs, 8,192 SDF queries + 768
+     finite-difference normals, 2.5x cervical-margin weighting, 4.0x missing-region weighting,
      0.20x surface normal supervision, and 0.10x counterfactual scene/FOV/scanner consistency.
 """
 from __future__ import annotations
@@ -364,16 +365,17 @@ def train_seg_residual(args, train_ids: List[str], out_dir: Path, device: torch.
         need_queries=False,
         base_seed=args.seed + args.fold * 17,
     )
+    use_amp = bool(args.amp and device.type == "cuda")
     loader = DataLoader(
         ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
-        pin_memory=True, drop_last=True, persistent_workers=(args.num_workers > 0),
+        pin_memory=(device.type == "cuda"), drop_last=True, persistent_workers=(args.num_workers > 0),
     )
 
     seg_c = ResidualToothSegUNet(in_channels=5).to(device)
     seg_f = ResidualToothSegUNet(in_channels=5).to(device)
     opt = torch.optim.AdamW(list(seg_c.parameters()) + list(seg_f.parameters()), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-5)
-    scaler = torch.amp.GradScaler("cuda", enabled=args.amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     t0 = time.time()
     for ep in range(1, args.epochs + 1):
@@ -388,7 +390,7 @@ def train_seg_residual(args, train_ids: List[str], out_dir: Path, device: torch.
             yc = batch["res_mask_coarse"].unsqueeze(1).to(device, non_blocking=True)
             yf = batch["res_mask_fine"].unsqueeze(1).to(device, non_blocking=True)
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=args.amp):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 lc = bce_dice_loss(seg_c(xc), yc)
                 lf = bce_dice_loss(seg_f(xf), yf)
                 loss = lc + lf
@@ -460,19 +462,20 @@ def train_implicit_arm(args, train_ids: List[str], out_dir: Path, device: torch.
         need_queries=True,
         base_seed=args.seed + args.fold * 31,
     )
+    use_amp = bool(args.amp and device.type == "cuda")
     loader = DataLoader(
         ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
-        pin_memory=True, drop_last=True, persistent_workers=(args.num_workers > 0),
+        pin_memory=(device.type == "cuda"), drop_last=True, persistent_workers=(args.num_workers > 0),
     )
 
     model = DualScaleDirectImplicitNetV2(in_channels=5, hidden_mlp=320).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     dev_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
-    print(f"[v42 {arm} f{args.fold}] DualScaleDirectImplicitNetV2 params={n_params:.2f}M | target={target_mode} | cf={enable_cf} | device={dev_name}", flush=True)
+    print(f"[MicroCrown {arm} f{args.fold}] DualScaleDirectImplicitNetV2 params={n_params:.2f}M | target={target_mode} | cf={enable_cf} | device={dev_name}", flush=True)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-5)
-    scaler = torch.amp.GradScaler("cuda", enabled=args.amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     t0 = time.time()
     history = []
@@ -495,14 +498,14 @@ def train_implicit_arm(args, train_ids: List[str], out_dir: Path, device: torch.
 
             if use_seg_frontend:
                 # Replace BOTH ch0 (cbct_norm) & ch1 (local_dog) strictly with binary mask & zeros -> ZERO CBCT grayscale!
-                with torch.no_grad(), torch.amp.autocast("cuda", enabled=args.amp):
+                with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
                     pc = (torch.sigmoid(seg_c(xc)) >= 0.5).to(xc.dtype)
                     pf = (torch.sigmoid(seg_f(xf)) >= 0.5).to(xf.dtype)
                 xc = torch.cat([pc, torch.zeros_like(pc), xc[:, 2:]], dim=1)
                 xf = torch.cat([pf, torch.zeros_like(pf), xf[:, 2:]], dim=1)
 
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=args.amp):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 feats = model.encode(xc, xf)
                 s_hat, s_coarse = model.decode(feats, pts_q, box_shift_mm=bshift)
 

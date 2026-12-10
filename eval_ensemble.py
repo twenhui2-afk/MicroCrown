@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""v4.2 True 5-Fold Continuous SDF Ensemble Evaluator on Frozen External Clinical Cohorts.
+"""Five-Fold Continuous SDF Ensemble Evaluator on External Clinical Cohorts.
 
-Evaluates the exact 5-fold SDF average S_ens(x) = (1/5) sum_{f=0..4} S_f(x) across ALL 4 arms
-with 100% single-variable fairness on:
-  1. external80_invivo (79 real multicenter in-vivo teeth x 4 blind cuts + optional excluded natural-defect cases)
-  2. figshare_unmasked (474 unmasked closed-bite full-arch clinical CBCT-IOS teeth / 97 patients)
-Uses the EXACT SAME deterministic blind cuts and Gate 1 scoring library as single-fold v4.2.
+Evaluates the exact 5-fold SDF average S_ens(x) = (1/5) sum_{f=0..4} S_f(x) across
+PCA-SSM, Seg-First, Direct CBCT-Sup and MicroCrown on:
+  1. external80_invivo (79 multicenter in vivo teeth x 4 clinical defects)
+  2. figshare_unmasked (474 unsegmented full-arch clinical CBCT-IOS teeth / 97 patients)
 """
 from __future__ import annotations
 
@@ -22,9 +21,8 @@ from scipy.spatial import cKDTree
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
-for cand in (THIS_DIR.parent / "v4_gate1", THIS_DIR):
-    if cand.is_dir() and str(cand) not in sys.path:
-        sys.path.append(str(cand))
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
 
 from microcrown.defects import sample_blind_defect
 from microcrown.geometry import extract_true_removed_patch_and_seam
@@ -75,6 +73,7 @@ def predict_sdf_ens5(
 
 def eval_external80_ens5(args, fold_models: List[dict], device: torch.device) -> List[dict]:
     data_dir = Path(args.data_dir)
+    exclude_ids = {s.strip() for s in getattr(args, "exclude_ids", "").split(",") if s.strip()}
     manifest_csv = data_dir / "manifest_v4_328.csv"
     ext_ids = []
     with manifest_csv.open(encoding="utf-8") as f:
@@ -215,7 +214,9 @@ def main():
     ap.add_argument("--fig_dir", default="")
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--eval_grid_g", type=int, default=160)
+    ap.add_argument("--exclude_ids", default="", help="Comma-separated case IDs treated as non-intact/natural-defect cases")
     ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--no_amp", action="store_false", dest="amp")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)

@@ -23,9 +23,8 @@ from scipy.ndimage import affine_transform
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
-for cand in (THIS_DIR.parent / "v4_gate1", THIS_DIR):
-    if cand.is_dir() and str(cand) not in sys.path:
-        sys.path.append(str(cand))
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
 
 from microcrown.defects import sample_blind_defect
 from microcrown.geometry import extract_true_removed_patch_and_seam
@@ -125,6 +124,7 @@ def prepare_perturbed_cbct_inputs(
 
 def run_anchor_perturbation(args, models: dict, device: torch.device) -> List[dict]:
     data_dir = Path(args.data_dir)
+    exclude_ids = {s.strip() for s in getattr(args, "exclude_ids", "").split(",") if s.strip()}
     ext_ids = []
     with (data_dir / "manifest_v4_328.csv").open(encoding="utf-8") as f:
         for r in csv.DictReader(f):
@@ -136,7 +136,6 @@ def run_anchor_perturbation(args, models: dict, device: torch.device) -> List[di
 
     radii = [float(x) for x in args.radii.split(",")]
     seeds = list(range(int(args.n_seeds)))
-    exclude_ids = {s.strip() for s in getattr(args, "exclude_ids", "").split(",") if s.strip()}
     rows = []
     t0 = time.time()
 
@@ -221,6 +220,7 @@ def main():
     ap.add_argument("--max_cases", type=int, default=0)
     ap.add_argument("--exclude_ids", default="", help="Comma-separated case IDs to exclude")
     ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--no_amp", action="store_false", dest="amp")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

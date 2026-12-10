@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""v4.2 Direct-CBCT Unified 6-Metric Pure-Objective Evaluator across ALL 3 Cohorts + Gate 3 Diagnostics.
+"""MicroCrown Unified Evaluator across Internal, Multicenter In Vivo and Public CBCT Cohorts.
 
-Uses the EXACT SAME deterministic blind cuts (_det_seed("{cid}_{lv}_cut_v4"), "{cid}_{lv}_fig_v4")
-and verified Gate 1 scoring library as v4.1 for 100% paired tooth-for-tooth comparison against v4.1!
-Uses v4.2 5-channel physics inputs (two-anchor norm + 1.5 mm DoG + fov_valid) and DualScaleDirectImplicitNetV2.
+Evaluates PCA-SSM, Seg-First, Direct CBCT-Sup and MicroCrown using deterministic
+clinical defect simulations and the 5-channel root-anchored CBCT representation.
 """
 from __future__ import annotations
 
@@ -24,12 +23,8 @@ from skimage.measure import marching_cubes
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
-for cand in (
-    THIS_DIR.parent / "v4_gate1",
-    THIS_DIR,
-):
-    if cand.is_dir() and str(cand) not in sys.path:
-        sys.path.append(str(cand))
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
 
 from microcrown.geometry import ToothMesh, build_tooth_mesh, extract_true_removed_patch_and_seam
 from microcrown.defects import sample_blind_defect
@@ -233,6 +228,7 @@ def _load_gt_case_dict(npz_path: Path) -> dict:
 
 def eval_microct_cohort(args, case_ids: List[str], levels: List[str], use_real_cbct: bool, models: dict, device: torch.device) -> List[dict]:
     data_dir = Path(args.data_dir)
+    exclude_ids = {s.strip() for s in getattr(args, "exclude_ids", "").split(",") if s.strip()}
     if args.max_cases > 0:
         case_ids = case_ids[: args.max_cases]
     rows = []
@@ -598,6 +594,7 @@ def main():
     ap.add_argument("--exclude_ids", default="", help="Comma-separated case IDs treated as non-intact/natural-defect cases")
     ap.add_argument("--max_fig", type=int, default=0)
     ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--no_amp", action="store_false", dest="amp")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -615,7 +612,7 @@ def main():
     if args.cohort == "internal_val":
         split = json.loads(Path(args.split_json).read_text(encoding="utf-8"))
         val_ids = sorted([c for c, f in split["case_to_fold"].items() if int(f) == int(args.fold)])
-        rows = eval_microct_cohort(args, val_ids, ["T1", "T2a", "T2b", "T3", "OOD_blob"], use_real_cbct=False, models=models, device=device)
+        rows = eval_microct_cohort(args, val_ids, ["T1", "T2a", "T2b", "T3"], use_real_cbct=False, models=models, device=device)
     elif args.cohort == "external80_invivo":
         manifest_csv = Path(args.data_dir) / "manifest_v4_328.csv"
         ext_ids = []

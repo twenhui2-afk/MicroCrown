@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""v4.2 Frozen Fold-0 5-Arm Evaluator on Unsegmented Public Full-Arch CBCT-IOS (Scheme 3A).
+"""Frozen Fold-0 Five-Workflow Evaluator on Unsegmented Public Full-Arch CBCT-IOS (Scheme 3A).
 
-Evaluates all 5 models (arm1_ssm, arm2_seg_complete, arm3_direct_cbct020,
-arm4_direct_uct20, arm5_deepsdf) using strictly frozen Fold-0 weights on all
-474 unsegmented public CBCT-IOS teeth (947 T2b/T3 defects) with Scheme 3A:
+Evaluates all five workflows (arm1_ssm, arm2_seg_complete, arm3_direct_cbct020,
+arm4_direct_uct20, arm5_deepsdf) using frozen Fold-0 weights on unsegmented
+public CBCT-IOS teeth (T2b/T3 defects) with decoupled Scheme 3A metrics:
   1. ios_missing_asd_mm      : One-way Removed-IOS -> Pred distance (mm)
   2. ios_intact_asd_mm       : One-way Intact-Wall IOS -> Pred distance (mm)
   3. ios_lat_p95_mm          : 95th-percentile 2D horizontal extrusion beyond the
                                reference tooth's occlusal-plane IOS convex hull (mm)
                                (immune to uneven gingival margins & concealed proximal contacts)
   + ios_lat_overhang_gt100_pct / gt150_pct / ios_lat_max_mm (neighbor-fusion audit)
-  + Scheme 2 cross-tooth-bug-free bidirectional ASD (fix15 / fix65), 3D overhang,
-    and legacy ios_bidir_missing_asd_mm for exact reproducibility audit.
+  + bidirectional reference ASD variants and 3D overhang summaries.
 """
 from __future__ import annotations
 
@@ -28,9 +27,8 @@ from scipy.spatial import ConvexHull, cKDTree
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
-for cand in (THIS_DIR.parent / "v4_gate1", THIS_DIR):
-    if cand.is_dir() and str(cand) not in sys.path:
-        sys.path.append(str(cand))
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
 
 from train_deepsdf import load_deepsdf_models, predict_deepsdf_grid
 from eval_cohorts import (
@@ -113,13 +111,14 @@ def eval_figshare_5arm_fold0(args, models: dict, device: torch.device) -> List[d
                 cut_radial_cap_mm=6.6,
                 air_fill_seed=_det_seed(f"{cid}_{lv}_figair"),
             )
+            use_amp = bool(args.amp and device.type == "cuda")
             if args.arm == "arm5_deepsdf":
                 sdf_g = predict_deepsdf_grid(
-                    inp["x_fine"], cls_id, models, device, eval_grid_g=args.eval_grid_g, amp=args.amp
+                    inp["x_fine"], cls_id, models, device, eval_grid_g=args.eval_grid_g, amp=use_amp
                 )
             else:
                 sdf_g = predict_sdf_grid_for_arm(
-                    args.arm, inp["x_coarse"], inp["x_fine"], cls_id, models, device, args.eval_grid_g, args.amp
+                    args.arm, inp["x_coarse"], inp["x_fine"], cls_id, models, device, args.eval_grid_g, use_amp
                 )
             pred_mesh = _extract_prompted_mesh_from_sdf(
                 sdf_g, FINE_CENTER, FINE_HALF, inp["R_prompt_to_canon"], inp["origin_canon"]
@@ -229,6 +228,7 @@ def main():
     ap.add_argument("--eval_grid_g", type=int, default=160)
     ap.add_argument("--max_cases", type=int, default=0)
     ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--no_amp", action="store_false", dest="amp")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

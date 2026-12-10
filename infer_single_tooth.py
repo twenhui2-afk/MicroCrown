@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Standalone Single-Tooth Clinical CBCT Inference for MicroCrown.
 
-Given an unsegmented clinical CBCT volume (.nii/.nii.gz or .npz) and two anatomical
+Given an unsegmented clinical CBCT volume (.nii/.nii.gz) and two anatomical
 root anchors (p_mid: mid-root centroid in mm; p_cerv: cervical centroid in mm, in
 the CBCT world coordinate frame), reconstructs an individualized 3D crown mesh at
-160^3 marching-cubes resolution and writes an OBJ or STL/PLY surface mesh.
+160^3 marching-cubes resolution and writes an OBJ surface mesh.
 
 Example:
   python infer_single_tooth.py \
       --cbct_nii /path/to/clinical_cbct.nii.gz \
       --p_mid 12.4,-8.2,-6.5 \
       --p_cerv 12.1,-8.0,0.0 \
-      --ckpt /path/to/ckpt_microcrown.pt \
+      --ckpt /path/to/ckpt_arm4_direct_uct20_fold0.pt \
       --out_obj /path/to/reconstructed_crown.obj
 """
 from __future__ import annotations
@@ -22,9 +22,11 @@ from typing import Tuple
 
 import nibabel as nib
 import numpy as np
+from scipy.ndimage import label as cc_label
 from skimage.measure import marching_cubes
 import torch
 
+from microcrown.geometry import build_tooth_mesh
 from microcrown.models import DualScaleDirectImplicitNetV2
 from microcrown.physics_sim import FINE_CENTER, FINE_HALF, prepare_v42_real_cbct_eval_inputs
 
@@ -80,13 +82,48 @@ def predict_crown_mesh(
 
     sdf_grid = sdf_out.reshape(grid_res, grid_res, grid_res)
     spacing = (2.0 * FINE_HALF) / float(grid_res - 1)
-    verts_vox, faces, _, _ = marching_cubes(sdf_grid, level=0.0, spacing=(spacing, spacing, spacing))
-    verts_prompt = verts_vox + (FINE_CENTER - FINE_HALF)
+    occ = sdf_grid <= 0.0
+    if int(occ.sum()) < 80:
+        raise RuntimeError("No valid tooth iso-surface (sdf <= 0) detected inside the inference box.")
+
+    lbl, n_cc = cc_label(occ)
+    if n_cc > 1:
+        idx_cerv = np.round((np.array([0.0, 0.0, 0.0]) - (FINE_CENTER - FINE_HALF)) / spacing).astype(int)
+        idx_cerv = np.clip(idx_cerv, 0, grid_res - 1)
+        patch = lbl[
+            max(0, idx_cerv[0] - 3):min(grid_res, idx_cerv[0] + 4),
+            max(0, idx_cerv[1] - 3):min(grid_res, idx_cerv[1] + 4),
+            max(0, idx_cerv[2] - 3):min(grid_res, idx_cerv[2] + 4),
+        ]
+        hits = patch[patch > 0]
+        if len(hits) > 0:
+            keep_id = int(np.bincount(hits).argmax())
+        else:
+            best_id, best_d = 1, 1e9
+            for cid_cc in range(1, n_cc + 1):
+                m_cc = (lbl == cid_cc)
+                if int(m_cc.sum()) < 80:
+                    continue
+                c_p = (FINE_CENTER - FINE_HALF) + np.argwhere(m_cc).mean(axis=0) * spacing
+                d_ax = float(np.linalg.norm(c_p - np.array([0.0, 0.0, 1.5])))
+                if d_ax < best_d:
+                    best_d = d_ax
+                    best_id = cid_cc
+            keep_id = best_id
+        sdf_clean = np.where(lbl == keep_id, sdf_grid, np.maximum(sdf_grid, 0.25))
+    else:
+        sdf_clean = sdf_grid
+
+    pad = 1
+    sdf_pad = np.pad(sdf_clean, pad, mode="constant", constant_values=1.0)
+    verts_vox, faces, _, _ = marching_cubes(sdf_pad.astype(np.float32), level=0.0, spacing=(spacing, spacing, spacing))
+    verts_prompt = (FINE_CENTER - FINE_HALF)[None, :] + (verts_vox - pad * spacing)
     # Transform back from root-anchored prompt coordinates to input CBCT world coordinates
     R_p2c = inp["R_prompt_to_canon"]
-    t_p2c = inp["t_prompt_to_canon"]
-    verts_world = (verts_prompt @ R_p2c.T) + t_p2c[None, :]
-    return verts_world.astype(np.float32), faces.astype(np.int32)
+    orig_c = inp["origin_canon"]
+    verts_world = (verts_prompt @ R_p2c.T) + orig_c[None, :]
+    mesh = build_tooth_mesh(verts_world, faces)
+    return mesh.verts.astype(np.float32), mesh.faces.astype(np.int32)
 
 
 def main():
@@ -106,7 +143,7 @@ def main():
 
     device = torch.device(args.device)
     model = DualScaleDirectImplicitNetV2(in_channels=5, hidden_mlp=320).to(device)
-    ck = torch.load(args.ckpt, map_location=device)
+    ck = torch.load(args.ckpt, map_location=device, weights_only=False)
     state = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
     model.load_state_dict(state)
     model.eval()

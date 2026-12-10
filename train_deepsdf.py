@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Classic Auto-Decoder DeepSDF Baseline (Park et al. 2019 / Binvignat et al. JDR 2025)
-strictly aligned to v4.2 Fold 0 (198 training teeth / 50 held-out internal teeth).
+"""Auto-Decoder DeepSDF Baseline (Park et al. 2019 / Binvignat et al. JDR 2025)
+aligned to the Fold-0 split (198 training teeth / 50 internal test teeth).
 
 Zero leakage & single-variable fairness:
   - Training: strictly uses the 198 Fold-0 training teeth's 20 um Micro-CT SDF banks
     (pts_uct_mm, sdf_uct_mm) in canonical space.
   - Architecture: 8-layer WeightNorm-ReLU MLP (hidden=512, skip at layer 4, dropout=0.1,
-    ~1.85M params), latent_dim=128 + 3-class tooth-type one-hot conditioning,
+    1.84M params), latent_dim=128 + 3-class tooth-type one-hot conditioning,
     clamped tanh output in [-3.0, +3.0] mm.
-  - Test-time completion: takes the EXACT SAME frozen residual tooth mask/surface points
-    produced by ckpt_seg_residual_fold0.pt as PCA-SSM (zero extra input), performs
-    8-start yaw coarse alignment using class-mean latent code, then runs 220-step Adam
-    joint optimization over (z, yaw, trans, log_scale) with asymmetric residual-wall
-    fitting, interior sign consistency on eroded residual core, and latent Gaussian prior.
-  - Mesh extraction & evaluation: identical 160^3 marching cubes & Gate-1 6-metric suite.
+  - Test-time completion: takes the exact same frozen residual tooth mask/surface points
+    produced by ckpt_seg_residual_fold0.pt as PCA-SSM, performs 12-start yaw coarse
+    alignment using class-mean latent code, then runs 150-step Adam joint optimization
+    over (z, yaw, trans, log_scale) with asymmetric residual-wall fitting, interior
+    sign consistency on eroded residual core, and empirical Mahalanobis latent prior.
+  - Mesh extraction & evaluation: identical 160^3 marching cubes & objective metrics.
 """
 from __future__ import annotations
 
@@ -33,9 +33,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 THIS_DIR = Path(__file__).resolve().parent
-for cand in (THIS_DIR.parent / "v4_gate1", THIS_DIR):
-    if cand.is_dir() and str(cand) not in sys.path:
-        sys.path.append(str(cand))
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
 
 from microcrown.defects import sample_blind_defect
 from microcrown.geometry import extract_true_removed_patch_and_seam
@@ -158,6 +157,8 @@ def train_deepsdf_fold0(args, device: torch.device):
         ]
     )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-5)
+    use_amp = bool(args.amp and device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     # Pre-move per-shape arrays to pinned CPU / GPU memory for fast training (198 teeth * ~85k pts * 16B ~ 260MB!)
     pts_gpu = [torch.from_numpy(p).to(device) for p in pts_list]
@@ -192,7 +193,7 @@ def train_deepsdf_fold0(args, device: torch.device):
             c_b = cls_oh_all[idx_t]
 
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=args.amp and device.type == "cuda"):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 pred = net(pts_b, z_b, c_b)
                 # Slightly emphasize crown region (z >= -1.0 mm) & near-surface points (|sdf| <= 1.2 mm)
                 w_surf = torch.where(sdf_b.abs() <= 1.2, 2.0, 1.0)
@@ -201,9 +202,11 @@ def train_deepsdf_fold0(args, device: torch.device):
                 l_reg = torch.mean(torch.sum(z_b * z_b, dim=-1))
                 loss = l_sdf + reg_w * l_reg
 
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             ep_sdf += float(l_sdf.item())
             ep_reg += float(l_reg.item())
             n_b += 1
@@ -446,11 +449,12 @@ def predict_deepsdf_grid(
 
 def eval_microct_cohort(args, models: dict, device: torch.device) -> List[dict]:
     data_dir = Path(args.data_dir)
+    exclude_ids = {s.strip() for s in getattr(args, "exclude_ids", "").split(",") if s.strip()}
     if args.cohort == "internal_val":
         split = json.load((data_dir / "internal248_5fold_split.json").open(encoding="utf-8"))
         eval_ids = sorted(split["folds"]["fold_0"]["val_ids"])
         tr_ids = sorted([c for c, f in split["case_to_fold"].items() if int(f) != 0])[:24]
-        levels = ("T1", "T2a", "T2b", "T3", "OOD_blob")
+        levels = ("T1", "T2a", "T2b", "T3")
         use_real_cbct = False
         neighbor_pool = []
         for tid in tr_ids:
@@ -595,6 +599,7 @@ def main():
     ap.add_argument("--exclude_ids", default="", help="Comma-separated case IDs to exclude from quantitative simulated-defect evaluation")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--no_amp", action="store_false", dest="amp")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

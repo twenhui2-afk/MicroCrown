@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Gate 1 Geometry Core: Exact Closed 20 um Reference Surface, True Removed Patch D,
+"""Geometry Core: Closed 20 um Reference Surface, Removed Surface Patch D,
 1D Seam Curve Gamma, Geodesic Banding, Exact Point-to-Triangle Distance & Ray Casting.
 
-Directly implements the converged mathematical definitions in:
-  workspace/T1_T3_ /the evaluation protocol
-Zero dependency on trimesh or external C++ libraries (pure NumPy/SciPy/skimage/nibabel).
+Pure NumPy/SciPy/scikit-image/nibabel implementation with zero external C++ mesh dependencies.
 """
 from __future__ import annotations
 
@@ -247,9 +245,9 @@ def extract_true_removed_patch_and_seam(
     inside_cut_fn: Callable[[np.ndarray], np.ndarray],
     seam_band_mm: float = 0.30,
 ) -> dict:
-    """Exact surface-provenance split fixing GPT's F1 empty-core flaw.
+    """Exact surface-provenance split separating removed patch D from surviving surface G_s.
 
-    Instead of thresholding Euclidean distance to Omega_d (which made G_d_core empty!),
+    Rather than thresholding Euclidean distance to Omega_d (which can leave interior bands empty),
     we evaluate the cutting solid Omega_base directly on original outer-surface triangles:
       - D (removed outer surface patch): original faces whose centroid is inside Omega_base.
       - G_s (surviving outer surface): complement faces on S_GT.

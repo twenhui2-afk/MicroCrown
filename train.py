@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""MicroCrown v5.2 Isolated Trainer for Dual-Scale Unsegmented CBCT Implicit Reconstruction.
+"""MicroCrown Trainer for Dual-Scale Unsegmented CBCT Implicit Reconstruction & PCA-SSM.
 
-Trains ONLY the two clean direct-CBCT implicit models (two-stage segmentation completely removed):
-  - arm4_direct_uct20 : MicroCrown (0.20 mm solid pure-CBCT Otsu supervision via --cbct020_override_dir)
-  - arm4_direct_uct20   : MicroCrown (20 um Micro-CT acquired, 0.16 mm isotropic grid SDF/normal supervision)
+Supports the two training workflows in this script (DeepSDF uses train_deepsdf.py):
+  - arm4_direct_uct20 : MicroCrown (20 um Micro-CT SDF/normal supervision + online clinical CBCT simulation)
+  - arm1_ssm          : Fold-specific per-class 20-mode Micro-CT SDF statistical shape model (PCA-SSM)
 
-Exact battle-tested hyperparameters of v5_train.py preserved verbatim (lr=4e-4, batch_size=4,
-epochs=140, samples_per_epoch=384, n_sdf_queries=8192, n_nrm_queries=768, cf_prob=0.30,
-class-balanced sampling, mp.Value shared epoch counter), with 3 clean audit upgrades:
-  1. Mandatory `--cbct020_override_dir` (v52_cbct020_solid_248) eliminating 0/248 excess hollow pulp.
-  2. Shuffles `idx_q` so counterfactual `[:2048]` covers BOTH global and 25% near-cut queries.
-  3. Zero two-stage segmentation dead code; full checkpoint metadata tagging (`version=v5.2_clean`, `train_ids`).
+Training defaults match the manuscript protocol: 140 epochs, 384 class-balanced scenes/epoch,
+batch size 4, AdamW lr=4e-4 cosine-annealed to 1e-5 (weight decay 1e-4), 8,192 SDF queries,
+768 finite-difference normal queries (eps=0.08 mm), and 2,048 shuffled cross-background
+consistency queries (30% pairing rate).
 """
 from __future__ import annotations
 
@@ -58,16 +56,10 @@ def seed_everything(seed: int):
 def load_fold_cases_ram(
     data_dir: Path,
     case_ids: List[str],
-    target_mode: str,
-    cbct020_override_dir: Optional[Path] = None,
+    target_mode: str = "uct",
 ) -> List[dict]:
-    if target_mode == "cbct020":
-        assert cbct020_override_dir is not None and cbct020_override_dir.is_dir(), (
-            f"arm4_direct_uct20 requires clean solid --cbct020_override_dir, got {cbct020_override_dir}"
-        )
     t0 = time.time()
     items = []
-    n_ov = 0
     for cid in case_ids:
         with np.load(data_dir / "npz" / f"{cid}.npz", allow_pickle=True) as d:
             rec = {
@@ -87,20 +79,13 @@ def load_fold_cases_ram(
                 rec["pts_mm"] = d["pts_uct_mm"].astype(np.float16)
                 rec["sdf_mm"] = d["sdf_uct_mm"].astype(np.float16)
                 rec["nrm"] = d["nrm_uct"].astype(np.float16)
-            elif target_mode == "cbct020":
-                ov_fp = cbct020_override_dir / f"{cid}.npz"
-                assert ov_fp.exists(), f"Missing solid CBCT020 override file: {ov_fp}"
-                with np.load(ov_fp, allow_pickle=True) as ov:
-                    rec["pts_mm"] = ov["pts_cbct020_mm"].astype(np.float16)
-                    rec["sdf_mm"] = ov["sdf_cbct020_mm"].astype(np.float16)
-                    rec["nrm"] = ov["nrm_cbct020"].astype(np.float16)
-                n_ov += 1
+            elif target_mode == "ssm":
+                rec["sdf_ssm_96"] = d["sdf_ssm_96"].astype(np.float16)
             else:
                 raise ValueError(f"Unsupported target_mode={target_mode}")
         items.append(rec)
     print(
-        f"[RAM v5.2 clean] Preloaded {len(items)} fold teeth (target={target_mode}, "
-        f"cbct020_solid_override={n_ov}) in {time.time() - t0:.1f}s",
+        f"[RAM] Preloaded {len(items)} fold teeth (target={target_mode}) in {time.time() - t0:.1f}s",
         flush=True,
     )
     return items
@@ -380,13 +365,26 @@ def verify_two_phantom_v52_clean(data_dir: Path, case_id: str) -> List[dict]:
     return results
 
 
+def train_arm1_ssm(args, train_ids: List[str], out_dir: Path):
+    t0 = time.time()
+    items = load_fold_cases_ram(Path(args.data_dir), train_ids, target_mode="ssm")
+    by_cls: Dict[int, List[np.ndarray]] = {0: [], 1: [], 2: []}
+    for it in items:
+        by_cls[it["tooth_class_id"]].append(it["sdf_ssm_96"].astype(np.float32))
+    stacked = {k: np.stack(v, axis=0) for k, v in by_cls.items() if len(v) > 0}
+    ssm = FoldPCASSMBaseline(n_modes=20)
+    ssm.fit_from_training_fold(stacked)
+    ssm_path = out_dir / f"ssm_fold{args.fold}.npz"
+    ssm.save(str(ssm_path))
+    print(f"[DONE arm1_ssm f{args.fold}] fitted counts={ {k: len(v) for k, v in stacked.items()} } -> {ssm_path} ({time.time()-t0:.1f}s)", flush=True)
+
+
 def train_implicit_arm(args, train_ids: List[str], out_dir: Path, device: torch.device):
     arm = args.arm
-    target_mode = "uct" if arm == "arm4_direct_uct20" else "cbct020"
+    target_mode = "uct"
     enable_cf = not args.no_cf
-    ov_dir = Path(args.cbct020_override_dir) if args.cbct020_override_dir else None
 
-    items = load_fold_cases_ram(Path(args.data_dir), train_ids, target_mode=target_mode, cbct020_override_dir=ov_dir)
+    items = load_fold_cases_ram(Path(args.data_dir), train_ids, target_mode=target_mode)
     ds = V52CleanPostCutDataset(
         items,
         samples_per_epoch=args.samples_per_epoch,
@@ -409,8 +407,8 @@ def train_implicit_arm(args, train_ids: List[str], out_dir: Path, device: torch.
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     dev_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
     print(
-        f"[v52_clean {arm} f{args.fold}] params={n_params:.2f}M | target={target_mode} | "
-        f"cbct020_solid={ov_dir is not None} | cf={enable_cf} | device={dev_name}",
+        f"[MicroCrown {arm} f{args.fold}] params={n_params:.2f}M | target={target_mode} | "
+        f"cf={enable_cf} | device={dev_name}",
         flush=True,
     )
 
@@ -506,7 +504,6 @@ def train_implicit_arm(args, train_ids: List[str], out_dir: Path, device: torch.
                 "arm": arm,
                 "fold": args.fold,
                 "target_mode": target_mode,
-                "cbct020_solid_override": str(ov_dir) if ov_dir else "",
                 "l_cf_shuffled": True,
                 "epochs": ep,
                 "planned_epochs": args.epochs,
@@ -516,7 +513,7 @@ def train_implicit_arm(args, train_ids: List[str], out_dir: Path, device: torch.
                 "args": vars(args),
             }, ckpt_path)
 
-    print(f"[DONE v52_clean {arm} f{args.fold}] elapsed={time.time() - t0:.1f}s", flush=True)
+    print(f"[DONE {arm} f{args.fold}] elapsed={time.time() - t0:.1f}s", flush=True)
 
 
 def main():
@@ -524,8 +521,7 @@ def main():
     ap.add_argument("--data_dir", required=True)
     ap.add_argument("--split_json", required=True)
     ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--arm", required=True, choices=["arm4_direct_uct20", "arm4_direct_uct20"])
-    ap.add_argument("--cbct020_override_dir", default="")
+    ap.add_argument("--arm", required=True, choices=["arm4_direct_uct20", "arm1_ssm"])
     ap.add_argument("--fold", type=int, default=0)
     ap.add_argument("--epochs", type=int, default=140)
     ap.add_argument("--samples_per_epoch", type=int, default=384)
@@ -550,11 +546,15 @@ def main():
     train_ids = sorted([cid for cid, f in c2f.items() if int(f) != int(args.fold)])
     val_ids = sorted([cid for cid, f in c2f.items() if int(f) == int(args.fold)])
     assert len(set(train_ids) & set(val_ids)) == 0, "Train/Val ID overlap!"
-    print(f"=== v52_train_clean | arm={args.arm} | fold={args.fold} | train={len(train_ids)} | val={len(val_ids)} ===", flush=True)
+    print(f"=== MicroCrown Trainer | arm={args.arm} | fold={args.fold} | train={len(train_ids)} | val={len(val_ids)} ===", flush=True)
+
+    if args.arm == "arm1_ssm":
+        train_arm1_ssm(args, train_ids, out_dir)
+        return
 
     if args.verify_two_phantom:
         tp = verify_two_phantom_v52_clean(Path(args.data_dir), train_ids[0])
-        (out_dir / f"two_phantom_v52_clean_{args.arm}_f{args.fold}.json").write_text(
+        (out_dir / f"two_phantom_{args.arm}_f{args.fold}.json").write_text(
             json.dumps(tp, indent=2), encoding="utf-8"
         )
 

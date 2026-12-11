@@ -2,14 +2,14 @@
 """MicroCrown and Comparator Network Architectures.
 
 Implements:
-  - DualScaleDirectImplicitNetV2 (MicroCrown / CBCT-supervised / two-stage segmentation backbone):
+  - DualScaleDirectImplicitNetV2 (MicroCrown):
       * 5-channel dual-scale input: [cbct_norm, local_dog_1p5mm, z/10, r/10, fov_valid]
       * Coarse branch (64^3, 32 mm FOV): 3D ResUNet predicting global context and 32^3 s_coarse(x)
       * Fine branch (96^3, 24 mm FOV, centered at z=+2.5 mm): multi-scale 3D ResEncoder
       * Residual implicit decoder: 3-block residual MLP (width 320) + 4-band cylindrical Fourier PE
       * Exact parameter count: 10,748,370 (10.75M)
-  - auxiliary segmentation: 3D residual U-Net frontend used by two-stage segmentation, PCA-SSM and DeepSDF
   - FoldPCASSMBaseline: per-tooth-class 20-mode Micro-CT SDF statistical shape prior baseline
+  - DeepSDFAutoDecoder: 8-layer WeightNorm-ReLU class-conditioned implicit auto-decoder (1.84M)
 """
 from __future__ import annotations
 

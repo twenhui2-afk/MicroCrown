@@ -1,33 +1,11 @@
 #!/usr/bin/env python3
-"""v5.2 Clean Unified 4-Model Evaluator (All Audit Root Causes C1, C2, H1, H2, H3, H5 + Medium Fixed).
+"""Unified three-model evaluation suite for MicroCrown (PCA-SSM, DeepSDF, MicroCrown).
 
-3-model benchmark (PCA-SSM, DeepSDF, MicroCrown):
-  - arm1_ssm           : Fold-specific PCA-SSM intact-tooth prior fitted to clean CBCT-resolution
-                         single-tooth residual surfaces (full 3D SO(3) pose + exact 48^3 bounds + 160^3 decode)
-  - arm5_deepsdf       : Fold-0 DeepSDF auto-decoder intact-tooth prior fitted to clean CBCT-resolution
-                         single-tooth residual surfaces (full 3D SO(3) pose + 160^3 decode)
-    - arm4_direct_uct20  : MicroCrown — Direct unsegmented 5-ch CBCT -> DualScaleDirectImplicitNetV2 (uCT sup)
-
-Root-cause guarantees implemented here:
-  1. C1 (Pure CBCT external masks): External 80 shape priors read pre-MicroCT solid single-CC masks
-     (external80_pure_cbct_fg_masks.npz, ZERO Micro-CT edits, ZERO open-apex hollow pulp).
-  2. C2 (True Native-CBCT Physical-mm Blind Inference on External 80 & Anchor Perturbation):
-     - Inference runs strictly in native CBCT RAS mm (`cb_aff_ras`, 1.0x scanner scale, ZERO Micro-CT
-       isotropic scale `0.965-1.064`, ZERO Micro-CT anchors).
-     - 2-point localization `(c_mid_root_nat, c_cerv_nat)` is estimated 100% from post-cut pure CBCT
-       (`estimate_blind_stroke_pure_cbct_v2`, 0/317 orientation flips, 0.51 mm median CEJ accuracy).
-     - Exact scanner-to-MicroCT transform `T_nat_to_canon` is applied ONLY at scoring time (and pure
-       SE(3) rigid sensitivity `missing_asd_rigid_mm` is logged alongside for full transparency).
-  3. H1 (Zero-Offset, IOS-Decoupled Figshare Evaluation): Reads `figshare_v52_clean` with 0.0000 mm
-     voxel-center alignment and 100% pure-CBCT masks/anchors; scores using area-uniform triangle surface
-     samples (invariant to marching-cubes vertex density) and records explicit row status for every case.
-  4. H2 & H3 (Bit-Exact Real-CBCT Two-Phantom 0.00e+00 & Fixed Patient Defect during Anchor Perturbation):
-     Post-cut patient CBCT volume is built ONCE per (case, level) in canonical XY with class-safe caps
-     (0/316 ext80 & 0/1,894 Figshare missed) and ~cut_3d percentile estimation; anchor perturbation jitters
-     the native-CBCT 2-point stroke ONLY without ever altering the patient scan.
-  5. H5 (Exact Marching-Cubes Island Removal): Suppresses ONLY rejected negative components.
-  6. Separate Directional Signed & Pure-Local Patch Metrics: Logs `signed_mean_err_mm`,
-     `true_overcontour_mm`, `true_undercontour_mm`, and `local_patch_asd_mm` alongside frozen 6-metric outputs.
+Supports internal ex vivo evaluation, multicenter in vivo CBCT-Micro-CT evaluation
+(with blind pure-CBCT root framing and rigid sensitivity), five-fold SDF ensembling,
+public full-arch CBCT-IOS evaluation, and root-anchor perturbation testing.
+MicroCrown supports exact 4-Yaw grid-equivariant SDF averaging, continuous isotropic
+Gaussian SDF fairing, and volume-preserving Taubin mesh fairing.
 """
 from __future__ import annotations
 
@@ -46,6 +24,7 @@ from scipy.ndimage import (
     binary_erosion,
     binary_fill_holes,
     find_objects,
+    gaussian_filter,
     label as cc_label,
 )
 from scipy.spatial import cKDTree
@@ -55,17 +34,8 @@ import torch
 import torch.nn.functional as F
 
 THIS_DIR = Path(__file__).resolve().parent
-V4_DIR = THIS_DIR.parent / "v4_direct_cbct"
-GATE1_DIR = THIS_DIR.parent / "v4_gate1"
-for cand in (
-    THIS_DIR,
-    V4_DIR,
-    GATE1_DIR,
-    Path("/public/home/kqmly_tangwenhui/tooth-implicit-recon/v5_clinical/code"),
-    Path("/public/home/kqmly_tangwenhui/tooth-implicit-recon/v4_direct_cbct/code"),
-):
-    if cand.is_dir() and str(cand) not in sys.path:
-        sys.path.append(str(cand))
+if str(THIS_DIR) not in sys.path:
+    sys.path.append(str(THIS_DIR))
 
 from microcrown.clinical_defects import CLINICAL_LEVELS, sample_clinical_defect, sample_clinical_defect_ios
 from microcrown.geometry import ToothMesh, build_tooth_mesh, extract_true_removed_patch_and_seam
@@ -982,13 +952,102 @@ def _load_external_native_transforms(path_str: str) -> Dict[str, dict]:
     return out
 
 
-def _predict_single(arm: str, inp: dict, cls_id: int, models: dict, device: torch.device, eval_grid_g: int, amp: bool):
+@torch.no_grad()
+def predict_direct_sdf_equivariant(
+    net,
+    x_coarse_np: np.ndarray,
+    x_fine_np: np.ndarray,
+    device: torch.device,
+    eval_grid_g: int = 160,
+    amp: bool = True,
+    tta_yaws: int = 4,
+) -> np.ndarray:
+    """Exact grid-equivariant C4 (0, 90, 180, 270 deg) batched SDF prediction with zero interpolation blur."""
+    n_yaws = int(tta_yaws)
+    assert n_yaws in (1, 4), f"Unsupported tta_yaws={n_yaws} (expected 1 or 4)"
+    xc0 = torch.from_numpy(x_coarse_np).to(device)
+    xf0 = torch.from_numpy(x_fine_np).to(device)
+    ks = list(range(n_yaws))
+    xc_b = torch.stack([torch.rot90(xc0, k=k, dims=(1, 2)) if k > 0 else xc0 for k in ks], dim=0)
+    xf_b = torch.stack([torch.rot90(xf0, k=k, dims=(1, 2)) if k > 0 else xf0 for k in ks], dim=0)
+    B = len(ks)
+
+    with torch.amp.autocast("cuda", enabled=amp and device.type == "cuda"):
+        feats = net.encode(xc_b, xf_b)
+        c1 = torch.linspace(-FINE_HALF, FINE_HALF, eval_grid_g, device=device)
+        gx, gy = torch.meshgrid(c1 + FINE_CENTER[0], c1 + FINE_CENTER[1], indexing="ij")
+        xy_flat = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1)
+        cz = c1 + FINE_CENTER[2]
+
+        sdf_b = np.empty((B, eval_grid_g, eval_grid_g, eval_grid_g), dtype=np.float32)
+        slab = 8
+        for z0 in range(0, eval_grid_g, slab):
+            z1 = min(eval_grid_g, z0 + slab)
+            nz = z1 - z0
+            z_vals = cz[z0:z1].view(1, nz, 1).expand(eval_grid_g * eval_grid_g, nz, 1)
+            xy_exp = xy_flat.unsqueeze(1).expand(eval_grid_g * eval_grid_g, nz, 2)
+            pts = torch.cat([xy_exp, z_vals], dim=-1).reshape(1, -1, 3).expand(B, -1, 3)
+            s_hat, _ = net.decode(feats, pts, box_shift_mm=None)
+            sdf_b[:, :, :, z0:z1] = s_hat.view(B, eval_grid_g, eval_grid_g, nz).float().cpu().numpy()
+
+    if B == 1:
+        return np.ascontiguousarray(sdf_b[0], dtype=np.float32)
+    inv = [np.ascontiguousarray(np.rot90(sdf_b[k], k=-k, axes=(0, 1)) if k > 0 else sdf_b[k], dtype=np.float32) for k in ks]
+    return np.mean(inv, axis=0).astype(np.float32)
+
+
+def taubin_fair_mesh(mesh: Optional[ToothMesh], n_iters: int = 15, lam: float = 0.50, mu: float = -0.53) -> Optional[ToothMesh]:
+    """Volume-preserving Taubin (lambda/mu) mesh fairing."""
+    if mesh is None or int(n_iters) <= 0:
+        return mesh
+    v = np.asarray(mesh.verts, dtype=np.float64).copy()
+    f = np.asarray(mesh.faces, dtype=np.int32)
+    n_v = len(v)
+    if n_v < 20 or len(f) < 20:
+        return mesh
+    e0 = np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]])
+    e1 = np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]])
+    key = e0.astype(np.int64) * n_v + e1.astype(np.int64)
+    _, uniq = np.unique(key, return_index=True)
+    src, dst = e0[uniq], e1[uniq]
+    deg = np.bincount(src, minlength=n_v).astype(np.float64)
+    inv_deg = np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)[:, None]
+    for _ in range(int(n_iters)):
+        acc = np.zeros_like(v)
+        np.add.at(acc, src, v[dst])
+        v = v + lam * (acc * inv_deg - v)
+        acc.fill(0.0)
+        np.add.at(acc, src, v[dst])
+        v = v + mu * (acc * inv_deg - v)
+    return build_tooth_mesh(v, f)
+
+
+def apply_sdf_fairing(sdf_g: np.ndarray, sdf_smooth_mm: float = 0.18) -> np.ndarray:
+    """Apply continuous isotropic 3D Gaussian fairing (sigma in mm) to predicted SDF before Marching Cubes."""
+    if float(sdf_smooth_mm) <= 0.0:
+        return sdf_g
+    vox_mm = (2.0 * FINE_HALF) / float(sdf_g.shape[0] - 1)
+    return gaussian_filter(sdf_g.astype(np.float32), sigma=float(sdf_smooth_mm) / vox_mm).astype(np.float32)
+
+
+def _predict_single(
+    arm: str,
+    inp: dict,
+    cls_id: int,
+    models: dict,
+    device: torch.device,
+    eval_grid_g: int,
+    amp: bool,
+    tta_yaws: int = 4,
+):
     if arm == "arm1_ssm":
         pts_surf, _ = extract_residual_surface_and_core_from_mask(inp["clean_res_mask_fine"])
         return predict_ssm_grid_from_surface(pts_surf, cls_id, models["ssm"], device, eval_grid_g=eval_grid_g)
     if arm == "arm5_deepsdf":
         pts_surf, pts_core = extract_residual_surface_and_core_from_mask(inp["clean_res_mask_fine"])
         return predict_deepsdf_grid_from_surface(pts_surf, pts_core, cls_id, models, device, eval_grid_g=eval_grid_g, amp=amp)
+    if int(tta_yaws) == 4:
+        return predict_direct_sdf_equivariant(models["net"], inp["x_coarse"], inp["x_fine"], device, eval_grid_g=eval_grid_g, amp=amp, tta_yaws=4)
     return predict_sdf_grid_for_arm(arm, inp["x_coarse"], inp["x_fine"], cls_id, models, device, eval_grid_g, amp)
 
 
@@ -1119,17 +1178,25 @@ def eval_microct_clean(
                         "origin_world": sim_i["origin_canon"],
                     }
 
+            tta_y = int(getattr(args, "tta_yaws", 4))
+            sm_mm = float(getattr(args, "sdf_smooth_mm", 0.18))
+            tb_it = int(getattr(args, "taubin_iters", 15))
             if ens_models is not None:
                 sdf_g = np.mean(
-                    [_predict_single(args.arm, inp, cd["tooth_class_id"], m_f, device, args.eval_grid_g, args.amp) for m_f in ens_models],
+                    [_predict_single(args.arm, inp, cd["tooth_class_id"], m_f, device, args.eval_grid_g, args.amp, tta_yaws=tta_y) for m_f in ens_models],
                     axis=0,
                 ).astype(np.float32)
             else:
-                sdf_g = _predict_single(args.arm, inp, cd["tooth_class_id"], models, device, args.eval_grid_g, args.amp)
+                sdf_g = _predict_single(args.arm, inp, cd["tooth_class_id"], models, device, args.eval_grid_g, args.amp, tta_yaws=tta_y)
+
+            if (not is_prior) and sm_mm > 0.0:
+                sdf_g = apply_sdf_fairing(sdf_g, sm_mm)
 
             pred_mesh_world = _extract_prompted_mesh_from_sdf_v52(
                 sdf_g, FINE_CENTER, FINE_HALF, inp["R_prompt_to_world"], inp["origin_world"]
             )
+            if (not is_prior) and tb_it > 0:
+                pred_mesh_world = taubin_fair_mesh(pred_mesh_world, n_iters=tb_it)
 
             # Scoring ONLY: map native-CBCT prediction to Micro-CT canonical scoring space
             if use_real_cbct:
@@ -1270,8 +1337,15 @@ def eval_figshare_clean(args, models: dict, device: torch.device) -> List[dict]:
                 )
                 inp = resample_postcut_real_cbct_to_prompt(hu_post, nat_fov, cval_air, A_cb, c_mid_r, c_cerv, yaw_rad=yaw)
 
-            sdf_g = _predict_single(args.arm, inp, cls_id, models, device, args.eval_grid_g, args.amp)
+            tta_y = int(getattr(args, "tta_yaws", 4))
+            sm_mm = float(getattr(args, "sdf_smooth_mm", 0.18))
+            tb_it = int(getattr(args, "taubin_iters", 15))
+            sdf_g = _predict_single(args.arm, inp, cls_id, models, device, args.eval_grid_g, args.amp, tta_yaws=tta_y)
+            if (not is_prior) and sm_mm > 0.0:
+                sdf_g = apply_sdf_fairing(sdf_g, sm_mm)
             pred_mesh = _extract_prompted_mesh_from_sdf_v52(sdf_g, FINE_CENTER, FINE_HALF, inp["R_prompt_to_world"], inp["origin_world"])
+            if (not is_prior) and tb_it > 0:
+                pred_mesh = taubin_fair_mesh(pred_mesh, n_iters=tb_it)
             if not _has_valid_crown(pred_mesh):
                 rows.append({
                     "cohort": "figshare_v52_clean", "arm": args.arm, "fold": args.fold,
@@ -1398,8 +1472,15 @@ def eval_anchor_perturb_clean(
                         inp = resample_postcut_real_cbct_to_prompt(
                             hu_post, nat_fov, cval_air, cb_aff_ras, c_mid, c_cerv, yaw_rad=yaw,
                         )
-                    sdf_g = _predict_single(args.arm, inp, cd["tooth_class_id"], models, device, args.eval_grid_g, args.amp)
+                    tta_y = int(getattr(args, "tta_yaws", 4))
+                    sm_mm = float(getattr(args, "sdf_smooth_mm", 0.18))
+                    tb_it = int(getattr(args, "taubin_iters", 15))
+                    sdf_g = _predict_single(args.arm, inp, cd["tooth_class_id"], models, device, args.eval_grid_g, args.amp, tta_yaws=tta_y)
+                    if (not is_prior) and sm_mm > 0.0:
+                        sdf_g = apply_sdf_fairing(sdf_g, sm_mm)
                     pred_nat = _extract_prompted_mesh_from_sdf_v52(sdf_g, FINE_CENTER, FINE_HALF, inp["R_prompt_to_world"], inp["origin_world"])
+                    if (not is_prior) and tb_it > 0:
+                        pred_nat = taubin_fair_mesh(pred_nat, n_iters=tb_it)
                     pred_mesh = _transform_mesh_affine(pred_nat, T_nat2can)
                     cov_ok = _has_valid_crown(pred_mesh)
                     m = evaluate_all_6_metrics(gt_mesh, pred_mesh if cov_ok else None, patch["d_face_mask"], tcls, ref_sec, coverage_ok=cov_ok)
@@ -1458,6 +1539,9 @@ def main():
     ap.add_argument("--require_full_epochs", type=int, default=0)
     ap.add_argument("--max_cases", type=int, default=0)
     ap.add_argument("--save_snapshots", action="store_true")
+    ap.add_argument("--tta_yaws", type=int, default=4, choices=[1, 4])
+    ap.add_argument("--sdf_smooth_mm", type=float, default=0.18)
+    ap.add_argument("--taubin_iters", type=int, default=15)
     ap.add_argument("--amp", action="store_true", default=True)
     args = ap.parse_args()
 

@@ -22,7 +22,7 @@ from typing import Tuple
 
 import nibabel as nib
 import numpy as np
-from scipy.ndimage import label as cc_label
+from scipy.ndimage import gaussian_filter, label as cc_label
 from skimage.measure import marching_cubes
 import torch
 
@@ -47,6 +47,30 @@ def save_obj(path: Path, verts: np.ndarray, faces: np.ndarray) -> None:
             f.write(f"f {tri[0] + 1} {tri[1] + 1} {tri[2] + 1}\n")
 
 
+def taubin_fair_vertices(verts: np.ndarray, faces: np.ndarray, n_iters: int = 15, lam: float = 0.50, mu: float = -0.53) -> np.ndarray:
+    """Volume-preserving Taubin surface fairing."""
+    if int(n_iters) <= 0 or len(verts) < 20 or len(faces) < 20:
+        return verts
+    v = np.asarray(verts, dtype=np.float64).copy()
+    f = np.asarray(faces, dtype=np.int32)
+    n_v = len(v)
+    e0 = np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]])
+    e1 = np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]])
+    key = e0.astype(np.int64) * n_v + e1.astype(np.int64)
+    _, uniq = np.unique(key, return_index=True)
+    src, dst = e0[uniq], e1[uniq]
+    deg = np.bincount(src, minlength=n_v).astype(np.float64)
+    inv_deg = np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)[:, None]
+    for _ in range(int(n_iters)):
+        acc = np.zeros_like(v)
+        np.add.at(acc, src, v[dst])
+        v = v + lam * (acc * inv_deg - v)
+        acc.fill(0.0)
+        np.add.at(acc, src, v[dst])
+        v = v + mu * (acc * inv_deg - v)
+    return v
+
+
 @torch.no_grad()
 def predict_crown_mesh(
     cbct_vol: np.ndarray,
@@ -57,8 +81,11 @@ def predict_crown_mesh(
     device: torch.device,
     grid_res: int = 160,
     chunk_pts: int = 65536,
+    tta_yaws: int = 4,
+    sdf_smooth_mm: float = 0.18,
+    taubin_iters: int = 15,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Run MicroCrown dual-scale implicit reconstruction and extract zero-level surface mesh."""
+    """Run MicroCrown dual-scale implicit reconstruction with 4-Yaw equivariant SDF averaging and fairing."""
     inp = prepare_v42_real_cbct_eval_inputs(
         cbct_vol.astype(np.float32),
         affine_vox_to_mm.astype(np.float64),
@@ -67,21 +94,30 @@ def predict_crown_mesh(
         inside_fn=None,
         yaw_rad=0.0,
     )
-    xc = torch.from_numpy(inp["x_coarse"][None]).to(device)
-    xf = torch.from_numpy(inp["x_fine"][None]).to(device)
+    n_yaws = int(tta_yaws)
+    assert n_yaws in (1, 4), f"Unsupported tta_yaws={n_yaws} (expected 1 or 4)"
+    xc0 = torch.from_numpy(inp["x_coarse"]).to(device)
+    xf0 = torch.from_numpy(inp["x_fine"]).to(device)
+    ks = list(range(n_yaws))
+    xc = torch.stack([torch.rot90(xc0, k=k, dims=(1, 2)) if k > 0 else xc0 for k in ks], dim=0)
+    xf = torch.stack([torch.rot90(xf0, k=k, dims=(1, 2)) if k > 0 else xf0 for k in ks], dim=0)
     feats = model.encode(xc, xf)
 
     c = np.linspace(-FINE_HALF, FINE_HALF, grid_res, dtype=np.float32)
     gx, gy, gz = np.meshgrid(c + FINE_CENTER[0], c + FINE_CENTER[1], c + FINE_CENTER[2], indexing="ij")
     pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1)
-    sdf_out = np.empty(len(pts), dtype=np.float32)
+    sdf_b = np.empty((n_yaws, len(pts)), dtype=np.float32)
     for s0 in range(0, len(pts), chunk_pts):
-        pt_t = torch.from_numpy(pts[s0:s0 + chunk_pts][None]).to(device)
+        pt_t = torch.from_numpy(pts[s0:s0 + chunk_pts]).to(device).unsqueeze(0).expand(n_yaws, -1, -1)
         s_hat, _ = model.decode(feats, pt_t)
-        sdf_out[s0:s0 + chunk_pts] = s_hat[0].cpu().numpy()
+        sdf_b[:, s0:s0 + chunk_pts] = s_hat.cpu().numpy()
 
-    sdf_grid = sdf_out.reshape(grid_res, grid_res, grid_res)
+    sdf_b = sdf_b.reshape(n_yaws, grid_res, grid_res, grid_res)
+    inv = [np.ascontiguousarray(np.rot90(sdf_b[k], k=-k, axes=(0, 1)) if k > 0 else sdf_b[k], dtype=np.float32) for k in ks]
+    sdf_grid = np.mean(inv, axis=0).astype(np.float32)
     spacing = (2.0 * FINE_HALF) / float(grid_res - 1)
+    if float(sdf_smooth_mm) > 0.0:
+        sdf_grid = gaussian_filter(sdf_grid, sigma=float(sdf_smooth_mm) / spacing).astype(np.float32)
     occ = sdf_grid <= 0.0
     if int(occ.sum()) < 80:
         raise RuntimeError("No valid tooth iso-surface (sdf <= 0) detected inside the inference box.")
@@ -122,6 +158,8 @@ def predict_crown_mesh(
     R_p2c = inp["R_prompt_to_canon"]
     orig_c = inp["origin_canon"]
     verts_world = (verts_prompt @ R_p2c.T) + orig_c[None, :]
+    if int(taubin_iters) > 0:
+        verts_world = taubin_fair_vertices(verts_world, faces, n_iters=int(taubin_iters))
     mesh = build_tooth_mesh(verts_world, faces)
     return mesh.verts.astype(np.float32), mesh.faces.astype(np.int32)
 
@@ -134,6 +172,9 @@ def main():
     ap.add_argument("--ckpt", required=True, help="Path to trained MicroCrown checkpoint (.pt)")
     ap.add_argument("--out_obj", required=True, help="Output reconstructed 3D crown mesh (.obj)")
     ap.add_argument("--grid_res", type=int, default=160, help="Marching cubes resolution (default: 160)")
+    ap.add_argument("--tta_yaws", type=int, default=4, choices=[1, 4], help="Grid-equivariant yaw passes (1 or 4)")
+    ap.add_argument("--sdf_smooth_mm", type=float, default=0.18, help="Continuous SDF Gaussian fairing sigma in mm")
+    ap.add_argument("--taubin_iters", type=int, default=15, help="Volume-preserving Taubin fairing iterations")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -151,6 +192,7 @@ def main():
     verts, faces = predict_crown_mesh(
         vol, affine, parse_vec3(args.p_mid), parse_vec3(args.p_cerv),
         model=model, device=device, grid_res=args.grid_res,
+        tta_yaws=args.tta_yaws, sdf_smooth_mm=args.sdf_smooth_mm, taubin_iters=args.taubin_iters,
     )
     save_obj(Path(args.out_obj), verts, faces)
     print(f"Saved reconstructed 3D crown mesh ({len(verts)} vertices, {len(faces)} faces) -> {args.out_obj}")

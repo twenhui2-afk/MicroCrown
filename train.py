@@ -30,17 +30,8 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
 THIS_DIR = Path(__file__).resolve().parent
-V4_DIR = THIS_DIR.parent / "v4_direct_cbct"
-GATE1_DIR = THIS_DIR.parent / "v4_gate1"
-for cand in (
-    THIS_DIR,
-    V4_DIR,
-    GATE1_DIR,
-    Path("/public/home/kqmly_tangwenhui/tooth-implicit-recon/v4_direct_cbct/code"),
-    Path("/public/home/kqmly_tangwenhui/tooth-implicit-recon/v5_clinical/code"),
-):
-    if cand.is_dir() and str(cand) not in sys.path:
-        sys.path.append(str(cand))
+if str(THIS_DIR) not in sys.path:
+    sys.path.append(str(THIS_DIR))
 
 from microcrown.clinical_defects import (
     CLINICAL_LEVELS,

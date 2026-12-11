@@ -729,3 +729,34 @@ def evaluate_all_6_metrics(
         "ssm_indiv_gain_mm": m6,
         "_section_profiles": m5.get("profiles", []),
     }
+
+
+def outside_dist_to_2d_convex_hull(pts_xy: np.ndarray, hull_xy: np.ndarray) -> np.ndarray:
+    """Exact 2D Euclidean extrusion outside the convex hull of hull_xy (0 inside/on hull)."""
+    from scipy.spatial import ConvexHull
+
+    if len(hull_xy) < 4 or len(pts_xy) == 0:
+        return np.zeros(len(pts_xy), dtype=np.float64)
+    hull = ConvexHull(hull_xy)
+    eq = hull.equations
+    verts = hull_xy[hull.vertices]
+    vals = pts_xy @ eq[:, :2].T + eq[:, 2][None, :]
+    inside = np.all(vals <= 1e-9, axis=1)
+    out_dist = np.zeros(len(pts_xy), dtype=np.float64)
+    out_idx = np.flatnonzero(~inside)
+    if len(out_idx) == 0:
+        return out_dist
+    p = pts_xy[out_idx]
+    a = verts
+    b = np.roll(verts, -1, axis=0)
+    ab = b - a
+    ab_len2 = np.sum(ab * ab, axis=1) + 1e-12
+    chunk = 4096
+    for s0 in range(0, len(p), chunk):
+        pc = p[s0 : s0 + chunk]
+        ap = pc[:, None, :] - a[None, :, :]
+        t = np.clip(np.sum(ap * ab[None, :, :], axis=2) / ab_len2[None, :], 0.0, 1.0)
+        proj = a[None, :, :] + t[:, :, None] * ab[None, :, :]
+        d2 = np.sum((pc[:, None, :] - proj) ** 2, axis=2)
+        out_dist[out_idx[s0 : s0 + chunk]] = np.sqrt(np.min(d2, axis=1))
+    return out_dist

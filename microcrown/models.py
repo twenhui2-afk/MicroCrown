@@ -2,13 +2,13 @@
 """MicroCrown and Comparator Network Architectures.
 
 Implements:
-  - DualScaleDirectImplicitNetV2 (MicroCrown / Direct CBCT-Sup / Seg-First backbone):
+  - DualScaleDirectImplicitNetV2 (MicroCrown / CBCT-supervised / two-stage segmentation backbone):
       * 5-channel dual-scale input: [cbct_norm, local_dog_1p5mm, z/10, r/10, fov_valid]
       * Coarse branch (64^3, 32 mm FOV): 3D ResUNet predicting global context and 32^3 s_coarse(x)
       * Fine branch (96^3, 24 mm FOV, centered at z=+2.5 mm): multi-scale 3D ResEncoder
       * Residual implicit decoder: 3-block residual MLP (width 320) + 4-band cylindrical Fourier PE
       * Exact parameter count: 10,748,370 (10.75M)
-  - ResidualToothSegUNet: 3D residual U-Net frontend used by Seg-First, PCA-SSM and DeepSDF
+  - auxiliary segmentation: 3D residual U-Net frontend used by two-stage segmentation, PCA-SSM and DeepSDF
   - FoldPCASSMBaseline: per-tooth-class 20-mode Micro-CT SDF statistical shape prior baseline
 """
 from __future__ import annotations
@@ -218,34 +218,6 @@ class DualScaleDirectImplicitNetV2(nn.Module):
         return grad / torch.clamp(torch.linalg.norm(grad, dim=-1, keepdim=True), min=1e-6)
 
 
-class ResidualToothSegUNet(nn.Module):
-    """Lightweight 3D Residual U-Net strictly for Seg-First, PCA-SSM and DeepSDF comparators.
-    Predicts ONLY the visible post-cut residual tooth mask on both 96^3 fine & 64^3 coarse grids.
-    """
-
-    def __init__(self, in_channels: int = 3):
-        super().__init__()
-        self.e0 = ResBlock3D(in_channels, 20, stride=1)
-        self.e1 = ResBlock3D(20, 40, stride=2)
-        self.e2 = ResBlock3D(40, 80, stride=2)
-        self.e3 = ResBlock3D(80, 128, stride=2)
-        self.d2 = ResBlock3D(128 + 80, 64, stride=1)
-        self.d1 = ResBlock3D(64 + 40, 32, stride=1)
-        self.d0 = ResBlock3D(32 + 20, 20, stride=1)
-        self.out = nn.Conv3d(20, 1, kernel_size=1)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        e0 = self.e0(x)
-        e1 = self.e1(e0)
-        e2 = self.e2(e1)
-        e3 = self.e3(e2)
-        u2 = F.interpolate(e3, size=e2.shape[2:], mode="trilinear", align_corners=True)
-        d2 = self.d2(torch.cat([u2, e2], dim=1))
-        u1 = F.interpolate(d2, size=e1.shape[2:], mode="trilinear", align_corners=True)
-        d1 = self.d1(torch.cat([u1, e1], dim=1))
-        u0 = F.interpolate(d1, size=e0.shape[2:], mode="trilinear", align_corners=True)
-        d0 = self.d0(torch.cat([u0, e0], dim=1))
-        return self.out(d0)
 
 
 class FoldPCASSMBaseline:
@@ -393,3 +365,54 @@ class FoldPCASSMBaseline:
             "scale": float(sc.item()),
             "trans": trans.detach().cpu().numpy().tolist(),
         }
+
+
+SDF_CLAMP_MM = 3.0
+
+
+class DeepSDFAutoDecoder(nn.Module):
+    """Standard 8-layer Park et al. (2019) DeepSDF auto-decoder with class conditioning."""
+
+    def __init__(
+        self,
+        latent_dim: int = 128,
+        num_classes: int = 3,
+        hidden_dim: int = 512,
+        dropout: float = 0.1,
+        clamp_mm: float = SDF_CLAMP_MM,
+    ):
+        super().__init__()
+        self.latent_dim = int(latent_dim)
+        self.num_classes = int(num_classes)
+        self.hidden_dim = int(hidden_dim)
+        self.clamp_mm = float(clamp_mm)
+        in_dim = 3 + self.latent_dim + self.num_classes
+
+        self.fc0 = nn.utils.weight_norm(nn.Linear(in_dim, hidden_dim))
+        self.fc1 = nn.utils.weight_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.fc2 = nn.utils.weight_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.fc3 = nn.utils.weight_norm(nn.Linear(hidden_dim, hidden_dim - in_dim))
+        self.fc4 = nn.utils.weight_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.fc5 = nn.utils.weight_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.fc6 = nn.utils.weight_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.fc7 = nn.utils.weight_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.out = nn.Linear(hidden_dim, 1)
+        self.drop = nn.Dropout(p=dropout)
+
+    def forward(self, pts_mm: torch.Tensor, z: torch.Tensor, cls_oh: torch.Tensor) -> torch.Tensor:
+        """pts_mm: (B, Q, 3) in canonical mm; z: (B, D); cls_oh: (B, C) -> sdf_mm: (B, Q)."""
+        ctr = pts_mm.new_tensor(FINE_CENTER, dtype=torch.float32)
+        p_norm = (pts_mm.float() - ctr) / float(FINE_HALF)
+        zc = torch.cat([z.float(), cls_oh.float()], dim=-1).unsqueeze(1).expand(-1, pts_mm.shape[1], -1)
+        x0 = torch.cat([p_norm, zc], dim=-1)
+
+        h = self.drop(F.relu(self.fc0(x0)))
+        h = self.drop(F.relu(self.fc1(h)))
+        h = self.drop(F.relu(self.fc2(h)))
+        h = self.drop(F.relu(self.fc3(h)))
+        h = torch.cat([h, x0], dim=-1)
+        h = self.drop(F.relu(self.fc4(h)))
+        h = self.drop(F.relu(self.fc5(h)))
+        h = self.drop(F.relu(self.fc6(h)))
+        h = self.drop(F.relu(self.fc7(h)))
+        return torch.tanh(self.out(h).squeeze(-1)) * self.clamp_mm

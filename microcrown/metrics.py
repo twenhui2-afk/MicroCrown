@@ -415,9 +415,9 @@ def extract_frozen_reference_sections(
       - Posterior: primary developmental groove floor polyline gamma(t) connecting mesial and
         distal fossae along the occlusal valley; 5 stations t in {0.1, 0.3, 0.5, 0.7, 0.9},
         v = [0, 0, 1], u = unit(z x (gamma(t+0.05) - gamma(t-0.05))).
-      - Anterior incisal defects (T2a, T2b, T3, OOD_blob): incisal edge / canine mesiodistal
+      - Anterior proximal/incisal defects (C2_proximal, C3_wear, C4_extensive): incisal edge / canine mesiodistal
         ridge polyline gamma(t); 5 stations t in {0.1, 0.3, 0.5, 0.7, 0.9}, v = [0, 0, 1].
-      - Anterior T1 lingual fossa: single named lingual fossa nadir q,
+      - Anterior lingual-fossa cavity (C1_occlusal): single named lingual fossa nadir q,
         v = unit((I - z z^T)(q - c_CEJ)), u = z (NEVER substituting incisal edge!).
     """
     verts = gt_mesh.verts
@@ -428,8 +428,8 @@ def extract_frozen_reference_sections(
     cn = normals[verts[:, 2] >= 0.0]
     h_c = float(np.percentile(cv[:, 2], 99.5))
 
-    # Case 1: Anterior T1 lingual fossa -> radial outward viewing vector v from mid-crown axis through q, u = z
-    if tooth_class == "anterior" and defect_level == "T1":
+    # Case 1: Anterior lingual-fossa cavity -> radial outward viewing vector v from mid-crown axis through q, u = z
+    if tooth_class == "anterior" and defect_level == "C1_occlusal":
         lms = detect_named_landmarks_complete(gt_mesh, "anterior")
         nf = lms.get("lingual_fossa_nadir", np.zeros((0, 3)))
         if len(nf) == 0:

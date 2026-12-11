@@ -1125,12 +1125,12 @@ def eval_microct_clean(
             if is_nat:
                 spec = None
                 patch = {"d_face_mask": gt_mesh.face_centroids[:, 2] >= 0.0}
-                ref_sec = extract_frozen_reference_sections(gt_mesh, tcls, "T1")
+                ref_sec = extract_frozen_reference_sections(gt_mesh, tcls, "C1_occlusal")
             else:
                 rng_cut = np.random.default_rng(_det_seed(f"{cid}_{lv}_clin_v52"))
                 spec = sample_clinical_defect(cd, lv, rng_cut)
                 patch = extract_true_removed_patch_and_seam(gt_mesh, spec.inside_fn, seam_band_mm=0.30)
-                ref_sec = extract_frozen_reference_sections(gt_mesh, tcls, "T1" if lv == "C1_occlusal" else "T2a")
+                ref_sec = extract_frozen_reference_sections(gt_mesh, tcls, lv)
 
             if use_real_cbct:
                 # 1. Fixed post-cut native CBCT & pure-CBCT residual mask
@@ -1445,7 +1445,7 @@ def eval_anchor_perturb_clean(
             rng_cut = np.random.default_rng(_det_seed(f"{cid}_{lv}_clin_v52"))
             spec = sample_clinical_defect(cd, lv, rng_cut)
             patch = extract_true_removed_patch_and_seam(gt_mesh, spec.inside_fn, seam_band_mm=0.30)
-            ref_sec = extract_frozen_reference_sections(gt_mesh, tcls, "T1" if lv == "C1_occlusal" else "T2a")
+            ref_sec = extract_frozen_reference_sections(gt_mesh, tcls, lv)
             rng_scene = np.random.default_rng(_det_seed(f"{cid}_{lv}_scene_v52"))
             yaw = float(rng_scene.uniform(0.0, 2.0 * math.pi))
 

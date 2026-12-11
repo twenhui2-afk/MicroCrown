@@ -136,10 +136,11 @@ Exact implementation constants referenced from the Online Supplemental Appendix:
 - **Shape-Prior Comparator Fitting (`eval_v52.py`)**: Single-tooth Otsu residual mask anchored at `p_cerv` with 1-voxel surface erosion (and 2-voxel interior core erosion for DeepSDF). PCA-SSM (`48³`, 20 modes): 8-yaw initialization + 90 Adam steps (`lr = 0.04` pose, `0.08` weights; asymmetric Huber `β = 0.4`, interior cavity-floor weight `0.25`). DeepSDF (width `512`, `1.84M` params, 128-dim latent, `±3.0 mm` clamp, 1,200 epochs): 12-yaw initialization + 150 Adam steps (`lr = 0.022` pose, `0.004` latent; asymmetric Huber `β = 0.25` + core hinge + Gaussian latent prior).
 - **Root-Localization Error Sensitivity (`eval_v52.py`)**: Independent per-axis uniform `±0.5` and `±1.0 mm` displacements (`uniform(-σ, +σ)` per XYZ coordinate, 3 deterministic seeds) applied to `p_mid` and `p_cerv` in native CBCT millimeters.
 
-## Data Availability
+## Data and Materials Availability
 
-- **Public Full-Arch CBCT–IOS Cohort**: Openly available under CC BY 4.0 via Figshare (`doi:10.6084/m9.figshare.26965903.v3`; Li 2024).
-- **Summary Source Data**: Quantitative summary tables and subgroup source data are provided in the Online Supplemental Source Data accompanying the manuscript.
+- **Institutional Paired CBCT–Micro-CT Cohorts**: The institutional internal and multicenter CBCT and Micro-CT datasets are not publicly available to protect patient privacy and confidentiality.
+- **Public Full-Arch CBCT–IOS Cohort**: Openly available under a CC BY 4.0 license via Figshare (`doi:10.6084/m9.figshare.26965903.v3`; Li 2024).
+- **Source Code**: Training, clinical CBCT simulation, inference and evaluation code is publicly hosted in this repository.
 
 ## License
 

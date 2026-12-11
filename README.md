@@ -113,7 +113,7 @@ python eval_v52.py --cohort ensemble --arm arm4_direct_uct20 \
   --ext_nat_transforms /path/to/external80_native_cbct_transforms.npz \
   --out_dir eval_ens5_out
 
-# Public full-arch CBCT-IOS evaluation (441 unique teeth, 93 patients)
+# Public full-arch CBCT-IOS evaluation (441 teeth, 93 patients)
 python eval_v52.py --cohort figshare --arm arm4_direct_uct20 --fold 0 \
   --run_dir runs/fold0 --data_dir /path/to/paired_pack \
   --fig_dir /path/to/public_fullarch_npz --out_dir eval_figshare_out
@@ -139,7 +139,7 @@ Exact implementation constants referenced from the Online Supplemental Appendix:
 ## Data Availability
 
 - **Public Full-Arch CBCT–IOS Cohort**: Openly available under CC BY 4.0 via Figshare (`doi:10.6084/m9.figshare.26965903.v3`; Li 2024).
-- **Institutional Paired CBCT–Micro-CT Cohorts & Pretrained Weights**: Institutional *ex vivo* and multicenter *in vivo* scans cannot be shared publicly due to hospital ethics and patient privacy restrictions. Summary source tables are provided in the Online Supplemental Source Data, and trained model weights are available from the corresponding authors upon reasonable academic request.
+- **Summary Source Data**: Quantitative summary tables and subgroup source data are provided in the Online Supplemental Source Data accompanying the manuscript.
 
 ## License
 
